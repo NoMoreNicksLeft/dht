@@ -20,18 +20,27 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 
+#pragma once
+
+#include <stddef.h>  /* size_t */
+#include <stdint.h>  /* int64_t */
+#include <stdio.h>   /* FILE */
+#include <time.h>    /* time_t */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ── Original BEP 5 interface ──────────────────────────────────────────────── */
 
 typedef void
 dht_callback_t(void *closure, int event,
                const unsigned char *info_hash,
                const void *data, size_t data_len);
 
-#define DHT_EVENT_NONE 0
-#define DHT_EVENT_VALUES 1
-#define DHT_EVENT_VALUES6 2
+#define DHT_EVENT_NONE        0
+#define DHT_EVENT_VALUES      1
+#define DHT_EVENT_VALUES6     2
 #define DHT_EVENT_SEARCH_DONE 3
 #define DHT_EVENT_SEARCH_DONE6 4
 
@@ -53,7 +62,7 @@ int dht_get_nodes(struct sockaddr_in *sin, int *num,
                   struct sockaddr_in6 *sin6, int *num6);
 int dht_uninit(void);
 
-/* This must be provided by the user. */
+/* Must be provided by the user */
 int dht_sendto(int sockfd, const void *buf, int len, int flags,
                const struct sockaddr *to, int tolen);
 int dht_blacklisted(const struct sockaddr *sa, int salen);
@@ -62,6 +71,50 @@ void dht_hash(void *hash_return, int hash_size,
               const void *v2, int len2,
               const void *v3, int len3);
 int dht_random_bytes(void *buf, size_t size);
+
+/* ── BEP 44: Storing Arbitrary Data in the DHT ─────────────────────────────── */
+
+#define DHT_BEP44_VALUE_MAX  1000
+#define DHT_BEP44_SALT_MAX   64
+#define DHT_BEP44_KEY_LEN    32    /* ed25519 public key */
+#define DHT_BEP44_SIG_LEN    64    /* ed25519 signature */
+#define DHT_BEP44_ITEM_TTL   600   /* seconds before unpublished item expires */
+#define DHT_BEP44_MAX_ITEMS  1024
+
+#define DHT_EVENT_VALUES44   5
+
+struct dht_bep44_item {
+    unsigned char  target[20];
+    unsigned char  v[DHT_BEP44_VALUE_MAX];
+    int            v_len;
+    unsigned char  key[DHT_BEP44_KEY_LEN];
+    unsigned char  sig[DHT_BEP44_SIG_LEN];
+    unsigned char  salt[DHT_BEP44_SALT_MAX];
+    int            salt_len;
+    int64_t        seq;
+    int            mutable_item;   /* renamed from 'mutable' — reserved in C++ */
+    time_t         store_time;
+};
+
+typedef void (*dht_bep44_callback)(void *closure,
+                                   const struct dht_bep44_item *item);
+
+int dht_get(const unsigned char *target,
+            int64_t seq_known,
+            dht_bep44_callback callback,
+            void *closure);
+
+int dht_put_immutable(const unsigned char *v, int v_len,
+                      dht_bep44_callback callback,
+                      void *closure);
+
+int dht_put_mutable(const unsigned char *key,
+                    const unsigned char *sig,
+                    const unsigned char *salt, int salt_len,
+                    int64_t seq,
+                    const unsigned char *v, int v_len,
+                    dht_bep44_callback callback,
+                    void *closure);
 
 #ifdef __cplusplus
 }

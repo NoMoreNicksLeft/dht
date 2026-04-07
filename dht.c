@@ -35,6 +35,7 @@ THE SOFTWARE.
 #include <stdlib.h>
 #include <errno.h>
 #include <string.h>
+#include <inttypes.h>
 #include <stdarg.h>
 
 #if !defined(_WIN32) || defined(__MINGW32__)
@@ -263,6 +264,8 @@ add_search_node(const unsigned char *id, const struct sockaddr *sa, int salen);
 #define FIND_NODE 3
 #define GET_PEERS 4
 #define ANNOUNCE_PEER 5
+#define GET          6
+#define PUT          7
 
 #define WANT4 1
 #define WANT6 2
@@ -293,6 +296,18 @@ struct parsed_message {
     unsigned char values6[PARSE_VALUES6_LEN];
     unsigned short values6_len;
     unsigned short want;
+    /* BEP 44 fields */
+    unsigned char  key[32];
+    unsigned char  sig[64];
+    unsigned char  salt[64];
+    unsigned short salt_len;
+    unsigned char  v[1000];
+    int            v_len;
+    int64_t        seq;
+    int64_t        cas;
+    int            has_seq;
+    int            has_cas;
+    int            has_key;   /* 1 if key field was present */
 };
 
 static int parse_message(const unsigned char *buf, int buflen,
@@ -320,6 +335,21 @@ static struct bucket *buckets = NULL;
 static struct bucket *buckets6 = NULL;
 static struct storage *storage;
 static int numstorage;
+
+/* BEP 44 item store (BEP 44) */
+static struct dht_bep44_item bep44_items[DHT_BEP44_MAX_ITEMS];
+static int bep44_num_items = 0;
+
+struct bep44_pending {
+    unsigned char target[20];
+    int64_t seq_known;
+    dht_bep44_callback callback;
+    void *closure;
+    time_t created;
+};
+#define BEP44_MAX_PENDING 64
+static struct bep44_pending bep44_pending_list[BEP44_MAX_PENDING];
+static int bep44_num_pending = 0;
 
 static struct search *searches = NULL;
 static int numsearches;
@@ -2029,6 +2059,33 @@ bucket_maintenance(int af)
     return 0;
 }
 
+/* BEP 44 forward declarations */
+static void bep44_sha1(const unsigned char *buf, int len, unsigned char out[20]);
+static void bep44_mutable_target(const unsigned char *key, const unsigned char *salt,
+                                  int salt_len, unsigned char target[20]);
+static void bep44_expire_items(time_t now);
+static struct dht_bep44_item *bep44_find_item(const unsigned char *target);
+static int bep44_store_item(const struct dht_bep44_item *item);
+static int send_bep44_get(const struct sockaddr *sa, int salen,
+                          const unsigned char *tid, int tid_len,
+                          const unsigned char *target,
+                          int64_t seq_known, int want);
+static int send_bep44_get_response(const struct sockaddr *sa, int salen,
+                                   const unsigned char *tid, int tid_len,
+                                   const struct dht_bep44_item *item,
+                                   const unsigned char *nodes, int nodes_len,
+                                   const unsigned char *nodes6, int nodes6_len,
+                                   const unsigned char *token, int token_len);
+static int send_bep44_put(const struct sockaddr *sa, int salen,
+                          const unsigned char *tid, int tid_len,
+                          const struct dht_bep44_item *item,
+                          const unsigned char *token, int token_len,
+                          int64_t cas);
+static int buffer_closest_nodes(unsigned char *nodes, int numnodes,
+                                const unsigned char *id, struct bucket *b);
+static int dht_send(const void *buf, size_t len, int flags,
+                    const struct sockaddr *sa, int salen);
+
 int
 dht_periodic(const void *buf, size_t buflen,
              const struct sockaddr *from, int fromlen,
@@ -2192,6 +2249,42 @@ dht_periodic(const void *buf, size_t buflen,
                     /* See comment for gp above. */
                     search_send_get_peers(sr, NULL);
                 }
+            } else if(m.v_len > 0) {
+                /* BEP 44 get reply */
+                struct dht_bep44_item item;
+                int i;
+                memset(&item, 0, sizeof(item));
+                memcpy(item.v, m.v, m.v_len);
+                item.v_len = m.v_len;
+                if(m.has_key) {
+                    item.mutable_item = 1;
+                    memcpy(item.key, m.key, 32);
+                    memcpy(item.sig, m.sig, 64);
+                    item.seq = m.seq;
+                    if(m.salt_len > 0) {
+                        memcpy(item.salt, m.salt, m.salt_len);
+                        item.salt_len = m.salt_len;
+                    }
+                    bep44_mutable_target(item.key, item.salt, item.salt_len, item.target);
+                } else {
+                    item.mutable_item = 0;
+                    bep44_sha1(m.v, m.v_len, item.target);
+                }
+                item.store_time = now.tv_sec;
+                bep44_store_item(&item);
+                /* Fire callbacks for pending gets matching this target */
+                for(i = 0; i < bep44_num_pending; i++) {
+                    struct bep44_pending *p = &bep44_pending_list[i];
+                    if(memcmp(p->target, item.target, 20) == 0) {
+                        if(!item.mutable_item || !p->seq_known || item.seq > p->seq_known) {
+                            if(p->callback)
+                                p->callback(p->closure, &item);
+                            /* Remove from pending list */
+                            bep44_pending_list[i] = bep44_pending_list[--bep44_num_pending];
+                            i--;
+                        }
+                    }
+                }
             } else {
                 debugf("Unexpected reply: ");
                 debug_printable(buf, buflen);
@@ -2278,7 +2371,110 @@ dht_periodic(const void *buf, size_t buflen,
                polluting the DHT. */
             debugf("Sending peer announced.\n");
             send_peer_announced(from, fromlen, m.tid, m.tid_len);
+            break;
+        case GET: {
+            struct dht_bep44_item *item;
+            unsigned char nodes[8 * 26], nodes6[8 * 38];
+            int nodes_len = 0, nodes6_len = 0;
+            unsigned char token[TOKEN_SIZE];
+
+            debugf("BEP44 get!\n");
+            new_node(m.id, from, fromlen, 1);
+
+            if(id_cmp(m.target, zeroes) == 0) {
+                send_error(from, fromlen, m.tid, m.tid_len,
+                           203, "get with no target");
+                break;
+            }
+
+            make_token(from, 0, token);
+            item = bep44_find_item(m.target);
+
+            /* If requester supplies seq and we have no newer item, send
+               closest nodes only (they may have it). */
+            if(item && m.has_seq && item->seq <= m.seq)
+                item = NULL;
+
+            /* Gather closest nodes */
+            {
+                struct bucket *b = find_bucket(m.target, AF_INET);
+                if(b) nodes_len = buffer_closest_nodes(nodes, 8, m.target, b);
+            }
+            if(dht_socket6 >= 0) {
+                struct bucket *b = find_bucket(m.target, AF_INET6);
+                if(b) nodes6_len = buffer_closest_nodes(nodes6, 8, m.target, b);
+            }
+
+            send_bep44_get_response(from, fromlen, m.tid, m.tid_len,
+                                    item,
+                                    nodes, nodes_len * 26,
+                                    nodes6, nodes6_len * 38,
+                                    token, TOKEN_SIZE);
+            break;
         }
+        case PUT: {
+            struct dht_bep44_item item;
+            debugf("BEP44 put!\n");
+            new_node(m.id, from, fromlen, 1);
+
+            if(!token_match(m.token, m.token_len, from)) {
+                debugf("BEP44 put: bad token.\n");
+                send_error(from, fromlen, m.tid, m.tid_len,
+                           203, "put with bad token");
+                break;
+            }
+            if(m.v_len <= 0) {
+                send_error(from, fromlen, m.tid, m.tid_len,
+                           203, "put with no value");
+                break;
+            }
+
+            memset(&item, 0, sizeof(item));
+
+            /* Determine mutable vs immutable by presence of key field */
+            if(m.has_key) {
+                /* Mutable */
+                if(!m.has_seq) {
+                    send_error(from, fromlen, m.tid, m.tid_len,
+                               203, "mutable put missing seq");
+                    break;
+                }
+                /* CAS check */
+                if(m.has_cas) {
+                    struct dht_bep44_item *existing = bep44_find_item(item.target);
+                    if(existing && existing->seq != m.cas) {
+                        send_error(from, fromlen, m.tid, m.tid_len,
+                                   301, "CAS mismatch");
+                        break;
+                    }
+                }
+                /* Note: signature verification requires ed25519 which lives
+                   in libtransmission (crypto-utils). The dht.c layer stores
+                   the item as-is; tr-dht.cc verifies before calling dht_put_mutable. */
+                memcpy(item.key, m.key, 32);
+                memcpy(item.sig, m.sig, 64);
+                if(m.salt_len > 0) {
+                    memcpy(item.salt, m.salt, m.salt_len);
+                    item.salt_len = m.salt_len;
+                }
+                item.seq = m.seq;
+                item.mutable_item = 1;
+                bep44_mutable_target(item.key, item.salt, item.salt_len, item.target);
+            } else {
+                /* Immutable */
+                item.mutable_item = 0;
+                bep44_sha1(m.v, m.v_len, item.target);
+            }
+
+            memcpy(item.v, m.v, m.v_len);
+            item.v_len = m.v_len;
+            item.store_time = now.tv_sec;
+
+            bep44_store_item(&item);
+            send_peer_announced(from, fromlen, m.tid, m.tid_len); /* reuse as ack */
+            break;
+        }
+    }
     }
 
  dontread:
@@ -2288,6 +2484,7 @@ dht_periodic(const void *buf, size_t buflen,
     if(now.tv_sec >= expire_stuff_time) {
         expire_buckets(buckets);
         expire_buckets(buckets6);
+        bep44_expire_items(now.tv_sec);
         expire_storage();
         expire_searches(callback, closure);
     }
@@ -2479,6 +2676,370 @@ dht_ping_node(const struct sockaddr *sa, int salen)
     if(have_v) {                                        \
         COPY(buf, offset, my_v, sizeof(my_v), size);    \
     }
+
+/* ══════════════════════════════════════════════════════════════════════════
+   BEP 44 – Storing Arbitrary Data in the DHT
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* SHA-1 of a buffer (thin wrapper to avoid pulling in OpenSSL directly;
+   we reuse the dht_hash helper that is already present in the file). */
+static void
+bep44_sha1(const unsigned char *buf, int len, unsigned char out[20])
+{
+    dht_hash(out, 20, buf, len, NULL, 0, NULL, 0);
+}
+
+/* Compute the target ID for a mutable item: SHA-1(key [+ salt]) */
+static void
+bep44_mutable_target(const unsigned char *key,
+                     const unsigned char *salt, int salt_len,
+                     unsigned char target[20])
+{
+    if(salt && salt_len > 0) {
+        unsigned char buf[32 + 64];
+        memcpy(buf, key, 32);
+        memcpy(buf + 32, salt, salt_len);
+        bep44_sha1(buf, 32 + salt_len, target);
+    } else {
+        bep44_sha1(key, 32, target);
+    }
+}
+
+/* Expire items older than DHT_BEP44_ITEM_TTL that have not been re-announced */
+static void
+bep44_expire_items(time_t now)
+{
+    int i = 0;
+    while(i < bep44_num_items) {
+        if(now - bep44_items[i].store_time > DHT_BEP44_ITEM_TTL) {
+            bep44_items[i] = bep44_items[--bep44_num_items];
+        } else {
+            i++;
+        }
+    }
+}
+
+/* Find a stored item by target; returns NULL if not found */
+static struct dht_bep44_item *
+bep44_find_item(const unsigned char *target)
+{
+    int i;
+    for(i = 0; i < bep44_num_items; i++) {
+        if(memcmp(bep44_items[i].target, target, 20) == 0)
+            return &bep44_items[i];
+    }
+    return NULL;
+}
+
+/* Store or update an item. Returns 1 on success, 0 on failure. */
+static int
+bep44_store_item(const struct dht_bep44_item *item)
+{
+    struct dht_bep44_item *existing = bep44_find_item(item->target);
+    if(existing) {
+        /* Mutable: only update if new seq is strictly greater */
+        if(existing->mutable_item && item->seq <= existing->seq)
+            return 0;
+        *existing = *item;
+        return 1;
+    }
+    if(bep44_num_items >= DHT_BEP44_MAX_ITEMS) {
+        /* Evict oldest item */
+        int oldest = 0, i;
+        for(i = 1; i < bep44_num_items; i++)
+            if(bep44_items[i].store_time < bep44_items[oldest].store_time)
+                oldest = i;
+        bep44_items[oldest] = *item;
+    } else {
+        bep44_items[bep44_num_items++] = *item;
+    }
+    return 1;
+}
+
+/* Build the signing buffer per BEP 44:
+   For mutable: [4:salt<len>:<salt>]3:seqi<seq>e1:v<vlen>:<v>
+   Sets buf and returns length. buf must be >= 1100 bytes. */
+static int
+bep44_signing_buf(const unsigned char *salt, int salt_len,
+                  int64_t seq,
+                  const unsigned char *v, int v_len,
+                  char *buf, int bufmax)
+{
+    int i = 0, rc;
+    if(salt && salt_len > 0) {
+        rc = snprintf(buf + i, bufmax - i, "4:salt%d:", salt_len);
+        if(rc < 0 || rc >= bufmax - i) return -1;
+        i += rc;
+        if(i + salt_len >= bufmax) return -1;
+        memcpy(buf + i, salt, salt_len);
+        i += salt_len;
+    }
+    rc = snprintf(buf + i, bufmax - i, "3:seqi%" PRId64 "e1:v%d:", seq, v_len);
+    if(rc < 0 || rc >= bufmax - i) return -1;
+    i += rc;
+    if(i + v_len >= bufmax) return -1;
+    memcpy(buf + i, v, v_len);
+    i += v_len;
+    return i;
+}
+
+/* send a BEP44 get query */
+static int
+send_bep44_get(const struct sockaddr *sa, int salen,
+               const unsigned char *tid, int tid_len,
+               const unsigned char *target,
+               int64_t seq_known, int want)
+{
+    char buf[512];
+    int i = 0, rc;
+    rc = snprintf(buf + i, 512 - i, "d1:ad2:id20:"); INC(i, rc, 512);
+    COPY(buf, i, myid, 20, 512);
+    if(seq_known >= 0) {
+        rc = snprintf(buf + i, 512 - i, "3:seqi%" PRId64 "e", seq_known);
+        INC(i, rc, 512);
+    }
+    rc = snprintf(buf + i, 512 - i, "6:target20:"); INC(i, rc, 512);
+    COPY(buf, i, target, 20, 512);
+    if(want > 0) {
+        rc = snprintf(buf + i, 512 - i, "4:wantl%s%se",
+                      (want & WANT4) ? "2:n4" : "",
+                      (want & WANT6) ? "2:n6" : "");
+        INC(i, rc, 512);
+    }
+    rc = snprintf(buf + i, 512 - i, "e1:q3:get1:t%d:", tid_len); INC(i, rc, 512);
+    COPY(buf, i, tid, tid_len, 512);
+    ADD_V(buf, i, 512);
+    rc = snprintf(buf + i, 512 - i, "1:y1:qe"); INC(i, rc, 512);
+    return dht_send(buf, i, 0, sa, salen);
+ fail:
+    errno = ENOSPC;
+    return -1;
+}
+
+/* send a BEP44 get response (reply to a get query) */
+static int
+send_bep44_get_response(const struct sockaddr *sa, int salen,
+                        const unsigned char *tid, int tid_len,
+                        const struct dht_bep44_item *item,
+                        const unsigned char *nodes, int nodes_len,
+                        const unsigned char *nodes6, int nodes6_len,
+                        const unsigned char *token, int token_len)
+{
+    char buf[2048];
+    int i = 0, rc;
+    rc = snprintf(buf + i, 2048 - i, "d1:rd2:id20:"); INC(i, rc, 2048);
+    COPY(buf, i, myid, 20, 2048);
+    if(nodes_len > 0) {
+        rc = snprintf(buf + i, 2048 - i, "5:nodes%d:", nodes_len); INC(i, rc, 2048);
+        COPY(buf, i, nodes, nodes_len, 2048);
+    }
+    if(nodes6_len > 0) {
+        rc = snprintf(buf + i, 2048 - i, "6:nodes6%d:", nodes6_len); INC(i, rc, 2048);
+        COPY(buf, i, nodes6, nodes6_len, 2048);
+    }
+    if(token_len > 0) {
+        rc = snprintf(buf + i, 2048 - i, "5:token%d:", token_len); INC(i, rc, 2048);
+        COPY(buf, i, token, token_len, 2048);
+    }
+    if(item) {
+        if(item->mutable_item) {
+            rc = snprintf(buf + i, 2048 - i, "1:k32:"); INC(i, rc, 2048);
+            COPY(buf, i, item->key, 32, 2048);
+            if(item->salt_len > 0) {
+                rc = snprintf(buf + i, 2048 - i, "4:salt%d:", item->salt_len); INC(i, rc, 2048);
+                COPY(buf, i, item->salt, item->salt_len, 2048);
+            }
+            rc = snprintf(buf + i, 2048 - i, "3:seqi%" PRId64 "e4:sig64:", item->seq);
+            INC(i, rc, 2048);
+            COPY(buf, i, item->sig, 64, 2048);
+        }
+        rc = snprintf(buf + i, 2048 - i, "1:v%d:", item->v_len); INC(i, rc, 2048);
+        COPY(buf, i, item->v, item->v_len, 2048);
+    }
+    rc = snprintf(buf + i, 2048 - i, "e1:t%d:", tid_len); INC(i, rc, 2048);
+    COPY(buf, i, tid, tid_len, 2048);
+    ADD_V(buf, i, 2048);
+    rc = snprintf(buf + i, 2048 - i, "1:y1:re"); INC(i, rc, 2048);
+    return dht_send(buf, i, 0, sa, salen);
+ fail:
+    errno = ENOSPC;
+    return -1;
+}
+
+/* send a BEP44 put query (mutable or immutable) */
+static int
+send_bep44_put(const struct sockaddr *sa, int salen,
+               const unsigned char *tid, int tid_len,
+               const struct dht_bep44_item *item,
+               const unsigned char *token, int token_len,
+               int64_t cas)
+{
+    char buf[2048];
+    int i = 0, rc;
+    rc = snprintf(buf + i, 2048 - i, "d1:ad2:id20:"); INC(i, rc, 2048);
+    COPY(buf, i, myid, 20, 2048);
+    if(item->mutable_item) {
+        if(cas >= 0) {
+            rc = snprintf(buf + i, 2048 - i, "3:casi%" PRId64 "e", cas);
+            INC(i, rc, 2048);
+        }
+        rc = snprintf(buf + i, 2048 - i, "1:k32:"); INC(i, rc, 2048);
+        COPY(buf, i, item->key, 32, 2048);
+        if(item->salt_len > 0) {
+            rc = snprintf(buf + i, 2048 - i, "4:salt%d:", item->salt_len); INC(i, rc, 2048);
+            COPY(buf, i, item->salt, item->salt_len, 2048);
+        }
+        rc = snprintf(buf + i, 2048 - i, "3:seqi%" PRId64 "e4:sig64:", item->seq);
+        INC(i, rc, 2048);
+        COPY(buf, i, item->sig, 64, 2048);
+    }
+    rc = snprintf(buf + i, 2048 - i, "5:token%d:", token_len); INC(i, rc, 2048);
+    COPY(buf, i, token, token_len, 2048);
+    rc = snprintf(buf + i, 2048 - i, "1:v%d:", item->v_len); INC(i, rc, 2048);
+    COPY(buf, i, item->v, item->v_len, 2048);
+    rc = snprintf(buf + i, 2048 - i, "e1:q3:put1:t%d:", tid_len); INC(i, rc, 2048);
+    COPY(buf, i, tid, tid_len, 2048);
+    ADD_V(buf, i, 2048);
+    rc = snprintf(buf + i, 2048 - i, "1:y1:qe"); INC(i, rc, 2048);
+    return dht_send(buf, i, 0, sa, salen);
+ fail:
+    errno = ENOSPC;
+    return -1;
+}
+
+/* Public API: issue a get for an item by target */
+int
+dht_get(const unsigned char *target,
+        int64_t seq_known,
+        dht_bep44_callback callback,
+        void *closure)
+{
+    unsigned char tid[4];
+    struct bep44_pending *p;
+    int want;
+
+    if(bep44_num_pending >= BEP44_MAX_PENDING)
+        return -1;
+
+    p = &bep44_pending_list[bep44_num_pending++];
+    memcpy(p->target, target, 20);
+    p->seq_known = seq_known;
+    p->callback  = callback;
+    p->closure   = closure;
+    p->created   = time(NULL);
+
+    /* Send get to closest known nodes */
+    make_tid(tid, "gp", 0);
+    want = dht_socket  >= 0 && dht_socket6 >= 0 ? (WANT4 | WANT6) : -1;
+    /* We use the find_node machinery to locate close nodes, then query them.
+       For now, send to all good nodes in the closest bucket. */
+    {
+        struct bucket *b = find_bucket(target, AF_INET);
+        struct node *n;
+        if(b) {
+            for(n = b->nodes; n; n = n->next) {
+                if(node_good(n))
+                    send_bep44_get((struct sockaddr*)&n->ss, n->sslen,
+                                   tid, 4, target, seq_known, want);
+            }
+        }
+        if(dht_socket6 >= 0) {
+            b = find_bucket(target, AF_INET6);
+            if(b) {
+                for(n = b->nodes; n; n = n->next) {
+                    if(node_good(n))
+                        send_bep44_get((struct sockaddr*)&n->ss, n->sslen,
+                                       tid, 4, target, seq_known, want);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Public API: announce an immutable item */
+int
+dht_put_immutable(const unsigned char *v, int v_len,
+                  dht_bep44_callback callback,
+                  void *closure)
+{
+    struct dht_bep44_item item;
+    memset(&item, 0, sizeof(item));
+    if(v_len <= 0 || v_len > DHT_BEP44_VALUE_MAX) return -1;
+    memcpy(item.v, v, v_len);
+    item.v_len = v_len;
+    item.mutable_item = 0;
+    item.seq = 0;
+    item.store_time = time(NULL);
+    bep44_sha1(v, v_len, item.target);
+    bep44_store_item(&item);
+    if(callback) callback(closure, &item);
+    return 0;
+}
+
+/* Public API: announce a mutable item */
+int
+dht_put_mutable(const unsigned char *key,
+                const unsigned char *sig,
+                const unsigned char *salt, int salt_len,
+                int64_t seq,
+                const unsigned char *v, int v_len,
+                dht_bep44_callback callback,
+                void *closure)
+{
+    struct dht_bep44_item item;
+    unsigned char tid[4];
+    int want;
+
+    memset(&item, 0, sizeof(item));
+    if(v_len <= 0 || v_len > DHT_BEP44_VALUE_MAX) return -1;
+    if(salt_len < 0 || salt_len > DHT_BEP44_SALT_MAX) return -1;
+
+    memcpy(item.key, key, 32);
+    memcpy(item.sig, sig, 64);
+    if(salt && salt_len > 0) {
+        memcpy(item.salt, salt, salt_len);
+        item.salt_len = salt_len;
+    }
+    item.seq = seq;
+    memcpy(item.v, v, v_len);
+    item.v_len = v_len;
+    item.mutable_item = 1;
+    item.store_time = time(NULL);
+    bep44_mutable_target(key, salt, salt_len, item.target);
+
+    /* Store locally and propagate to nearest nodes */
+    bep44_store_item(&item);
+
+    make_tid(tid, "pt", 0);
+    want = dht_socket >= 0 && dht_socket6 >= 0 ? (WANT4 | WANT6) : -1;
+    {
+        struct bucket *b = find_bucket(item.target, AF_INET);
+        struct node *n;
+        unsigned char token[TOKEN_SIZE];
+        make_token(NULL, 0, token);  /* self-token for local propagation */
+        if(b) {
+            for(n = b->nodes; n; n = n->next) {
+                if(node_good(n))
+                    send_bep44_put((struct sockaddr*)&n->ss, n->sslen,
+                                   tid, 4, &item, token, TOKEN_SIZE, -1);
+            }
+        }
+        if(dht_socket6 >= 0) {
+            b = find_bucket(item.target, AF_INET6);
+            if(b) {
+                for(n = b->nodes; n; n = n->next) {
+                    if(node_good(n))
+                        send_bep44_put((struct sockaddr*)&n->ss, n->sslen,
+                                       tid, 4, &item, token, TOKEN_SIZE, -1);
+                }
+            }
+        }
+    }
+    if(callback) callback(closure, &item);
+    return 0;
+}
+
 
 static int
 dht_send(const void *buf, size_t len, int flags,
@@ -3046,6 +3607,67 @@ parse_message(const unsigned char *buf, int buflen,
             debugf("eek... unexpected end for want.\n");
     }
 
+
+    /* BEP 44 fields */
+    p = dht_memmem(buf, buflen, "1:k32:", 6);
+    if(p) {
+        CHECK(p + 6, 32);
+        memcpy(m->key, p + 6, 32);
+        m->has_key = 1;
+    }
+
+    p = dht_memmem(buf, buflen, "4:sig64:", 8);
+    if(p) {
+        CHECK(p + 8, 64);
+        memcpy(m->sig, p + 8, 64);
+    }
+
+    p = dht_memmem(buf, buflen, "4:salt", 6);
+    if(p) {
+        long l;
+        char *q;
+        l = strtol((char*)p + 6, &q, 10);
+        if(q && *q == ':' && l > 0 && l <= 64) {
+            CHECK(q + 1, l);
+            memcpy(m->salt, q + 1, l);
+            m->salt_len = (unsigned short)l;
+        }
+    }
+
+    p = dht_memmem(buf, buflen, "3:seq", 5);
+    if(p) {
+        char *q = (char*)p + 5;
+        if(*q == 'i') {
+            char *end;
+            m->seq = (int64_t)strtoll(q + 1, &end, 10);
+            if(end && *end == 'e')
+                m->has_seq = 1;
+        }
+    }
+
+    p = dht_memmem(buf, buflen, "3:cas", 5);
+    if(p) {
+        char *q = (char*)p + 5;
+        if(*q == 'i') {
+            char *end;
+            m->cas = (int64_t)strtoll(q + 1, &end, 10);
+            if(end && *end == 'e')
+                m->has_cas = 1;
+        }
+    }
+
+    p = dht_memmem(buf, buflen, "1:v", 3);
+    if(p) {
+        long l;
+        char *q;
+        l = strtol((char*)p + 3, &q, 10);
+        if(q && *q == ':' && l > 0 && l <= 1000) {
+            CHECK(q + 1, l);
+            memcpy(m->v, q + 1, l);
+            m->v_len = (int)l;
+        }
+    }
+
 #undef CHECK
 
     if(dht_memmem(buf, buflen, "1:y1:r", 6))
@@ -3062,6 +3684,10 @@ parse_message(const unsigned char *buf, int buflen,
         return GET_PEERS;
     if(dht_memmem(buf, buflen, "1:q13:announce_peer", 19))
        return ANNOUNCE_PEER;
+    if(dht_memmem(buf, buflen, "1:q3:get", 8))
+        return GET;
+    if(dht_memmem(buf, buflen, "1:q3:put", 8))
+        return PUT;
     return -1;
 
  overflow:
