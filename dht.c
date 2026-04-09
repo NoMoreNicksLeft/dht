@@ -1606,6 +1606,15 @@ make_token(const struct sockaddr *sa, int old, unsigned char *token_return)
     int iplen;
     unsigned short port;
 
+    if(sa == NULL) {
+        /* NULL sa used for self-tokens (local propagation) — use zeros */
+        unsigned char zero[16] = {0};
+        dht_hash(token_return, TOKEN_SIZE,
+                 old ? oldsecret : secret, sizeof(secret),
+                 zero, 4, zero, 2);
+        return;
+    }
+
     if(sa->sa_family == AF_INET) {
         struct sockaddr_in *sin = (struct sockaddr_in*)sa;
         ip = &sin->sin_addr;
