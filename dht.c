@@ -175,6 +175,11 @@ struct search {
     struct search_node nodes[SEARCH_NODES];
     int numnodes;
     struct search *next;
+    /* BEP 44 iterative get fields (is_bep44 != 0 when active) */
+    int is_bep44;
+    int64_t bep44_seq_known;
+    dht_bep44_callback bep44_callback;
+    void *bep44_closure;
 };
 
 struct peer {
@@ -245,6 +250,9 @@ static int send_closest_nodes(const struct sockaddr *sa, int salen,
 static int send_get_peers(const struct sockaddr *sa, int salen,
                           unsigned char *tid, int tid_len,
                           unsigned char *infohash, int want, int confirm);
+static int send_bep44_get(const struct sockaddr *sa, int salen,
+                          const unsigned char *tid, int tid_len,
+                          const unsigned char *target, int64_t seq_known, int want);
 static int send_announce_peer(const struct sockaddr *sa, int salen,
                               unsigned char *tid, int tid_len,
                               unsigned char *infohas, unsigned short port,
@@ -1196,6 +1204,36 @@ search_send_get_peers(struct search *sr, struct search_node *n)
     return 1;
 }
 
+/* Like search_send_get_peers but sends a BEP 44 get_item instead. */
+static int
+search_send_bep44_get(struct search *sr, struct search_node *n)
+{
+    struct node *node;
+    unsigned char tid[4];
+
+    if(n == NULL) {
+        int i;
+        for(i = 0; i < sr->numnodes; i++) {
+            if(sr->nodes[i].pinged < 3 && !sr->nodes[i].replied &&
+               sr->nodes[i].request_time < now.tv_sec - DHT_SEARCH_RETRANSMIT)
+                n = &sr->nodes[i];
+        }
+    }
+
+    if(!n || n->pinged >= 3 || n->replied ||
+       n->request_time >= now.tv_sec - DHT_SEARCH_RETRANSMIT)
+        return 0;
+
+    make_tid(tid, "gp", sr->tid);
+    send_bep44_get((struct sockaddr*)&n->ss, n->sslen,
+                   tid, 4, sr->id, sr->bep44_seq_known, -1);
+    n->pinged++;
+    n->request_time = now.tv_sec;
+    node = find_node(n->id, n->ss.ss_family);
+    if(node) pinged(node, NULL);
+    return 1;
+}
+
 /* Insert a new node into any incomplete search. */
 static void
 add_search_node(const unsigned char *id, const struct sockaddr *sa, int salen)
@@ -1205,8 +1243,12 @@ add_search_node(const unsigned char *id, const struct sockaddr *sa, int salen)
         if(sr->af == sa->sa_family && sr->numnodes < SEARCH_NODES) {
             struct search_node *n =
                 insert_search_node(id, sa, salen, sr, 0, NULL, 0);
-            if(n)
-                search_send_get_peers(sr, n);
+            if(n) {
+                if(sr->is_bep44)
+                    search_send_bep44_get(sr, n);
+                else
+                    search_send_get_peers(sr, n);
+            }
         }
     }
 }
@@ -1233,7 +1275,12 @@ search_step(struct search *sr, dht_callback_t *callback, void *closure)
     }
 
     if(all_done) {
-        if(sr->port == 0) {
+        if(sr->is_bep44) {
+            /* BEP 44 iterative get done — value not found, fire callback with NULL */
+            if(sr->bep44_callback)
+                sr->bep44_callback(sr->bep44_closure, NULL);
+            goto done;
+        } else if(sr->port == 0) {
             goto done;
         } else {
             int all_acked = 1;
@@ -1278,7 +1325,10 @@ search_step(struct search *sr, dht_callback_t *callback, void *closure)
 
     j = 0;
     for(i = 0; i < sr->numnodes; i++) {
-        j += search_send_get_peers(sr, &sr->nodes[i]);
+        if(sr->is_bep44)
+            j += search_send_bep44_get(sr, &sr->nodes[i]);
+        else
+            j += search_send_get_peers(sr, &sr->nodes[i]);
         if(j >= DHT_INFLIGHT_QUERIES)
             break;
     }
@@ -2218,7 +2268,10 @@ dht_periodic(const void *buf, size_t buflen,
                         /* Since we received a reply, the number of
                            requests in flight has decreased.  Let's push
                            another request. */
-                        search_send_get_peers(sr, NULL);
+                        if(sr->is_bep44)
+                            search_send_bep44_get(sr, NULL);
+                        else
+                            search_send_get_peers(sr, NULL);
                 }
                 if(sr) {
                     insert_search_node(m.id, from, fromlen, sr,
@@ -2291,6 +2344,22 @@ dht_periodic(const void *buf, size_t buflen,
                             /* Remove from pending list */
                             bep44_pending_list[i] = bep44_pending_list[--bep44_num_pending];
                             i--;
+                        }
+                    }
+                }
+                /* Fire callbacks for active iterative BEP 44 searches */
+                {
+                    struct search *sr;
+                    for(sr = searches; sr; sr = sr->next) {
+                        if(sr->is_bep44 && !sr->done &&
+                           memcmp(sr->id, item.target, 20) == 0) {
+                            if(!item.mutable_item ||
+                               sr->bep44_seq_known < 0 ||
+                               item.seq > sr->bep44_seq_known) {
+                                if(sr->bep44_callback)
+                                    sr->bep44_callback(sr->bep44_closure, &item);
+                                sr->done = 1;
+                            }
                         }
                     }
                 }
@@ -2916,52 +2985,82 @@ send_bep44_put(const struct sockaddr *sa, int salen,
     return -1;
 }
 
-/* Public API: issue a get for an item by target */
+/* Public API: issue an iterative BEP 44 get for an item by target.
+   Uses the same search machinery as dht_search so responses from
+   intermediate nodes (which include closer node lists) drive the
+   walk towards the storing nodes, rather than querying only the
+   single closest bucket. */
 int
 dht_get(const unsigned char *target,
         int64_t seq_known,
         dht_bep44_callback callback,
         void *closure)
 {
-    unsigned char tid[4];
-    struct bep44_pending *p;
-    int want;
+    struct search *sr;
+    int i, j;
 
-    if(bep44_num_pending >= BEP44_MAX_PENDING)
+    /* Reuse an existing done BEP44 search for this target if possible */
+    for(sr = searches; sr; sr = sr->next) {
+        if(sr->is_bep44 && sr->done &&
+           memcmp(sr->id, target, 20) == 0) {
+            sr->done = 0;
+            sr->step_time = 0;
+            sr->bep44_seq_known = seq_known;
+            sr->bep44_callback  = callback;
+            sr->bep44_closure   = closure;
+            /* Re-ping all nodes */
+            for(i = 0; i < sr->numnodes; i++) {
+                sr->nodes[i].pinged = 0;
+                sr->nodes[i].replied = 0;
+                sr->nodes[i].request_time = 0;
+            }
+            goto send;
+        }
+    }
+
+    sr = new_search();
+    if(!sr)
         return -1;
 
-    p = &bep44_pending_list[bep44_num_pending++];
-    memcpy(p->target, target, 20);
-    p->seq_known = seq_known;
-    p->callback  = callback;
-    p->closure   = closure;
-    p->created   = time(NULL);
+    memset(sr, 0, sizeof(*sr));
+    sr->af   = dht_socket >= 0 ? AF_INET : AF_INET6;
+    sr->tid  = search_id++;
+    sr->is_bep44        = 1;
+    sr->bep44_seq_known = seq_known;
+    sr->bep44_callback  = callback;
+    sr->bep44_closure   = closure;
+    memcpy(sr->id, target, 20);
+    sr->done = 0;
+    sr->port = 0;
 
-    /* Send get to closest known nodes */
-    make_tid(tid, "gp", 0);
-    want = dht_socket  >= 0 && dht_socket6 >= 0 ? (WANT4 | WANT6) : -1;
-    /* We use the find_node machinery to locate close nodes, then query them.
-       For now, send to all good nodes in the closest bucket. */
+    /* Seed the search with nodes from the closest IPv4 bucket */
     {
         struct bucket *b = find_bucket(target, AF_INET);
-        struct node *n;
-        if(b) {
-            for(n = b->nodes; n; n = n->next) {
-                if(node_good(n))
-                    send_bep44_get((struct sockaddr*)&n->ss, n->sslen,
-                                   tid, 4, target, seq_known, want);
-            }
-        }
-        if(dht_socket6 >= 0) {
-            b = find_bucket(target, AF_INET6);
-            if(b) {
-                for(n = b->nodes; n; n = n->next) {
-                    if(node_good(n))
-                        send_bep44_get((struct sockaddr*)&n->ss, n->sslen,
-                                       tid, 4, target, seq_known, want);
-                }
-            }
-        }
+        if(b)
+            insert_search_bucket(b, sr);
+        /* Also pull in the neighbouring bucket for better coverage */
+        if(b && b->next)
+            insert_search_bucket(b->next, sr);
+    }
+    if(dht_socket6 >= 0 && sr->numnodes < SEARCH_NODES) {
+        struct bucket *b = find_bucket(target, AF_INET6);
+        if(b)
+            insert_search_bucket(b, sr);
+    }
+
+ send:
+    j = 0;
+    for(i = 0; i < sr->numnodes; i++) {
+        j += search_send_bep44_get(sr, &sr->nodes[i]);
+        if(j >= DHT_INFLIGHT_QUERIES)
+            break;
+    }
+    sr->step_time = now.tv_sec;
+
+    {
+        FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+        if(f) { fprintf(f, "dht_get iterative: sent %d initial get(s) to %d nodes\n",
+                        j, sr->numnodes); fclose(f); }
     }
     return 0;
 }
