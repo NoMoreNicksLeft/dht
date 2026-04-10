@@ -1225,6 +1225,18 @@ search_send_bep44_get(struct search *sr, struct search_node *n)
         return 0;
 
     make_tid(tid, "gp", sr->tid);
+    {
+        char ipbuf[64] = {};
+        unsigned short port = 0;
+        if(n->ss.ss_family == AF_INET) {
+            struct sockaddr_in *s = (struct sockaddr_in*)&n->ss;
+            inet_ntop(AF_INET, &s->sin_addr, ipbuf, sizeof(ipbuf));
+            port = ntohs(s->sin_port);
+        }
+        FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+        if(f) { fprintf(f, "send_bep44_get to %s:%d\n", ipbuf, port); fclose(f); }
+    }
+    int _snd_rc =
     send_bep44_get((struct sockaddr*)&n->ss, n->sslen,
                    tid, 4, sr->id, sr->bep44_seq_known, -1);
     n->pinged++;
@@ -1260,6 +1272,20 @@ search_step(struct search *sr, dht_callback_t *callback, void *closure)
 {
     int i, j;
     int all_done = 1;
+
+    if(sr->is_bep44) {
+        FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+        if(f) {
+            int replied = 0, pinged = 0;
+            for(i = 0; i < sr->numnodes; i++) {
+                if(sr->nodes[i].replied) replied++;
+                if(sr->nodes[i].pinged > 0) pinged++;
+            }
+            fprintf(f, "search_step bep44: nodes=%d replied=%d pinged=%d done=%d\n",
+                    sr->numnodes, replied, pinged, sr->done);
+            fclose(f);
+        }
+    }
 
     /* Check if the first 8 live nodes have replied. */
     j = 0;
@@ -2157,9 +2183,28 @@ dht_periodic(const void *buf, size_t buflen,
         int message;
         struct parsed_message m;
         unsigned short ttid;
+        /* Log all packets from subscriber (192.168.144.161) */
+        if(from && from->sa_family == AF_INET) {
+            struct sockaddr_in *s = (struct sockaddr_in*)from;
+            unsigned char *a = (unsigned char*)&s->sin_addr;
+            if(a[0]==192 && a[1]==168 && a[2]==144 && a[3]==161) {
+                FILE *f = fopen("/tmp/btpk_publisher.txt", "a");
+                if(f) { fprintf(f, "dht_periodic: packet from subscriber port %d len=%zu first=0x%02x\n",
+                                ntohs(s->sin_port), buflen, buflen>0 ? ((const unsigned char*)buf)[0] : 0); fclose(f); }
+            }
+        }
 
         if(is_martian(from))
+        {
+            if(from->sa_family == AF_INET) {
+                struct sockaddr_in *s = (struct sockaddr_in*)from;
+                char ip[64] = {};
+                inet_ntop(AF_INET, &s->sin_addr, ip, sizeof(ip));
+                FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+                if(f) { fprintf(f, "MARTIAN drop from %s:%d\n", ip, ntohs(s->sin_port)); fclose(f); }
+            }
             goto dontread;
+        }
 
         if(node_blacklisted(from, fromlen)) {
             debugf("Received packet from blacklisted node.\n");
@@ -2276,7 +2321,47 @@ dht_periodic(const void *buf, size_t buflen,
                 if(sr) {
                     insert_search_node(m.id, from, fromlen, sr,
                                        1, m.token, m.token_len);
-                    if(m.values_len > 0 || m.values6_len > 0) {
+                    {
+                        FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+                        if(f) { fprintf(f, "gp response: sr_bep44=%d nodes=%d+%d v_len=%d\n",
+                                        sr->is_bep44, m.nodes_len/26, m.nodes6_len/38, m.v_len); fclose(f); }
+                    }
+                    /* BEP 44: if this search is a mutable get and the response
+                       carries a value, process it here rather than falling through
+                       to the separate v_len>0 handler (which we never reach from gp). */
+                    if(sr->is_bep44 && m.v_len > 0 && m.has_key) {
+                        struct dht_bep44_item item;
+                        memset(&item, 0, sizeof(item));
+                        memcpy(item.v, m.v, m.v_len);
+                        item.v_len = m.v_len;
+                        if(m.has_key) {
+                            item.mutable_item = 1;
+                            memcpy(item.key, m.key, 32);
+                            memcpy(item.sig, m.sig, 64);
+                            item.seq = m.seq;
+                            if(m.salt_len > 0) {
+                                memcpy(item.salt, m.salt, m.salt_len);
+                                item.salt_len = m.salt_len;
+                            }
+                            bep44_mutable_target(item.key, item.salt, item.salt_len, item.target);
+                        } else {
+                            item.mutable_item = 0;
+                            bep44_sha1(m.v, m.v_len, item.target);
+                        }
+                        item.store_time = now.tv_sec;
+                        bep44_store_item(&item);
+                        if(!item.mutable_item ||
+                           sr->bep44_seq_known < 0 ||
+                           item.seq > sr->bep44_seq_known) {
+                            if(sr->bep44_callback)
+                                sr->bep44_callback(sr->bep44_closure, &item);
+                            sr->done = 1;
+                            {
+                                FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+                                if(f) { fprintf(f, "gp bep44 value found: seq=%lld\n", (long long)item.seq); fclose(f); }
+                            }
+                        }
+                    } else if(m.values_len > 0 || m.values6_len > 0) {
                         debugf("Got values (%d+%d)!\n",
                                m.values_len / 6, m.values6_len / 18);
                         if(callback) {
@@ -2458,6 +2543,17 @@ dht_periodic(const void *buf, size_t buflen,
 
             debugf("BEP44 get!\n");
             new_node(m.id, from, fromlen, 1);
+            /* Log incoming get for diagnostics */
+            if(from->sa_family == AF_INET) {
+                struct sockaddr_in *s = (struct sockaddr_in*)from;
+                char ip[64] = {};
+                unsigned short port = 0;
+                inet_ntop(AF_INET, &s->sin_addr, ip, sizeof(ip));
+                port = ntohs(s->sin_port);
+                FILE *f = fopen("/tmp/btpk_publisher.txt", "a");
+                if(f) { fprintf(f, "case GET from %s:%d item=%s\n",
+                                ip, port, bep44_find_item(m.target) ? "found" : "null"); fclose(f); }
+            }
 
             if(id_cmp(m.target, zeroes) == 0) {
                 send_error(from, fromlen, m.tid, m.tid_len,
@@ -2834,6 +2930,31 @@ bep44_store_item(const struct dht_bep44_item *item)
     return 1;
 }
 
+/* Return up to `max` items from the store; returns actual count. */
+int
+dht_get_bep44_items(struct dht_bep44_item *out, int max)
+{
+    int n = bep44_num_items < max ? bep44_num_items : max;
+    int i;
+    for(i = 0; i < n; i++)
+        out[i] = bep44_items[i];
+    return n;
+}
+
+/* Restore items from persistent storage (called at startup before TTL check). */
+void
+dht_set_bep44_items(const struct dht_bep44_item *in, int count)
+{
+    int i;
+    time_t now = time(NULL);
+    for(i = 0; i < count; i++) {
+        /* Skip items that have already expired */
+        if(now - in[i].store_time > DHT_BEP44_ITEM_TTL)
+            continue;
+        bep44_store_item(&in[i]);
+    }
+}
+
 /* Build the signing buffer per BEP 44:
    For mutable: [4:salt<len>:<salt>]3:seqi<seq>e1:v<vlen>:<v>
    Sets buf and returns length. buf must be >= 1100 bytes. */
@@ -3063,6 +3184,40 @@ dht_get(const unsigned char *target,
                         j, sr->numnodes); fclose(f); }
     }
     return 0;
+}
+
+/* Seed an active BEP 44 get search with a specific sockaddr.
+   Finds the search by target and inserts the node directly,
+   then immediately sends a bep44_get to it. */
+int
+dht_get_add_hint(const unsigned char *target,
+                 const struct sockaddr *sa, int salen)
+{
+    /* Find active bep44 search for this target */
+    struct search *sr;
+    for(sr = searches; sr; sr = sr->next) {
+        if(sr->is_bep44 && !sr->done &&
+           memcmp(sr->id, target, 20) == 0) {
+            /* Send directly to the hint address without inserting into the
+               sorted node list (which may be full or reject the all-zero id).
+               We reuse the last slot as a temporary node. */
+            struct search_node tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            memcpy(&tmp.ss, sa, salen);
+            tmp.sslen = salen;
+            tmp.pinged = 0;
+            tmp.replied = 0;
+            tmp.request_time = 0;
+            int rc = search_send_bep44_get(sr, &tmp);
+            {
+            FILE *f = fopen("/tmp/btpk_debug.txt", "a");
+            if(f) { fprintf(f, "dht_get_add_hint: direct send rc=%d, search tid=%d numnodes=%d\n",
+                            rc, (int)sr->tid, sr->numnodes); fclose(f); }
+            }
+            return 1;
+        }
+    }
+    return 0; /* no active search found */
 }
 
 /* Public API: announce an immutable item */
