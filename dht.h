@@ -58,6 +58,7 @@ int dht_nodes(int af,
               int *good_return, int *dubious_return, int *cached_return,
               int *incoming_return);
 void dht_dump_tables(FILE *f);
+
 int dht_get_nodes(struct sockaddr_in *sin, int *num,
                   struct sockaddr_in6 *sin6, int *num6);
 int dht_uninit(void);
@@ -78,7 +79,7 @@ int dht_random_bytes(void *buf, size_t size);
 #define DHT_BEP44_SALT_MAX   64
 #define DHT_BEP44_KEY_LEN    32    /* ed25519 public key */
 #define DHT_BEP44_SIG_LEN    64    /* ed25519 signature */
-#define DHT_BEP44_ITEM_TTL   600   /* seconds before unpublished item expires */
+#define DHT_BEP44_ITEM_TTL   7200  /* seconds before unpublished item expires (2h) */
 #define DHT_BEP44_MAX_ITEMS  1024
 
 #define DHT_EVENT_VALUES44   5
@@ -96,6 +97,10 @@ struct dht_bep44_item {
     time_t         store_time;
 };
 
+/* BEP44 item store persistence */
+int dht_get_bep44_items(struct dht_bep44_item *out, int max);
+void dht_set_bep44_items(const struct dht_bep44_item *in, int count);
+
 typedef void (*dht_bep44_callback)(void *closure,
                                    const struct dht_bep44_item *item);
 
@@ -103,6 +108,11 @@ int dht_get(const unsigned char *target,
             int64_t seq_known,
             dht_bep44_callback callback,
             void *closure);
+
+/* Seed a BEP 44 get search with a specific node address.
+   Call after dht_get() to add a known node directly to the active search. */
+int dht_get_add_hint(const unsigned char *target,
+                     const struct sockaddr *sa, int salen);
 
 int dht_put_immutable(const unsigned char *v, int v_len,
                       dht_bep44_callback callback,
